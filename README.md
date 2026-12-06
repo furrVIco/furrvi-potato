@@ -21,7 +21,21 @@ larp's newer main, plus open upstream PRs that cut GPU and CPU work a frame or s
 
 No game files are included: larp runs your own copy of the game.
 
-## What's in v1.0.0
+## What's in v1.1.0
+
+Upstream larp main `7811930` (2026-12-07: 139 commits newer than v1.0.0's base, with #1041, #1070, #1090, #1092 and
+#1096 now merged upstream), everything below from v1.0.0, and five more open upstream PRs:
+
+- #1444: ray-tracing structure builds cost less CPU and GPU time (the bottom-level table stays on the card, barriers
+  are coalesced, fewer lock round-trips).
+- #1485: redundant GPU-wide barriers are dropped or folded together.
+- #1448: a faster present path, without a redundant back-buffer barrier.
+- #1557: repeated fixed-function state calls are skipped.
+- #1230: empty command lists are not submitted.
+
+`furrvi-potato.patch` is now the full difference from upstream `7811930`.
+
+## What was in v1.0.0
 
 Upstream larp main `1c44a1e` (2026-12-06) plus:
 
