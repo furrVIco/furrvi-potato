@@ -21,7 +21,18 @@ larp's newer main, plus open upstream PRs that cut GPU and CPU work a frame or s
 
 No game files are included: larp runs your own copy of the game.
 
-## What's in v1.1.0
+## What's in v1.1.1
+
+v1.1.0 plus:
+
+- A fix for a GPU hang: #1448's later fix from its author (`006c60a`), so an object the game lets go of is never
+  freed while a submission being registered still uses it.
+- Two more open upstream PRs, both approved upstream: #1526 (lock-free region checks on the draw, copy and read
+  paths) and #1537 (lock-free buffer-object lookups on the copy, write and release paths).
+
+The shader translator and pipeline descriptions are unchanged from v1.1.0, so updating keeps the shader cache.
+
+## What was in v1.1.0
 
 Upstream larp main `7811930` (2026-12-07: 139 commits newer than v1.0.0's base, with #1041, #1070, #1090, #1092 and
 #1096 now merged upstream), everything below from v1.0.0, and five more open upstream PRs:
