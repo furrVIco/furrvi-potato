@@ -2978,7 +2978,7 @@ index ff53cb9e..f64dcac8 100644
      /// strides; float, normalized, raw and structured ones are not, and the
      /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
 diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
-index f90af1ff..9b6c50f8 100644
+index f90af1ff..372411b8 100644
 --- a/crates/larp-gpu/src/descriptor/stage.rs
 +++ b/crates/larp-gpu/src/descriptor/stage.rs
 @@ -145,7 +145,7 @@ const SWEEP_FRAMES: u64 = 4;
@@ -2990,7 +2990,160 @@ index f90af1ff..9b6c50f8 100644
  const BUFFER: u32 = 1;
  
  /// On lines of memory of its own (64 bytes each): what recording threads
-@@ -416,6 +416,18 @@ struct Order {
+@@ -284,10 +284,97 @@ impl Drop for Staged {
+ /// while it looks): when it lets go, the set ends, its slots answering no
+ /// more, and its slots, views and resources wait together as a staged
+ /// view does ([`retire`]).
++/// Lock-free monotonic per-`FrameSet` range filter updated with `SeqCst`
++/// before a view is pushed into [`SetInner`]. Allows [`changed`] to skip
++/// locking `set.inner` whenever `[start, end)` cannot overlap any view in the
++/// set, avoiding O(T × N) pointer-chasing scans while `shadow.rs` holds
++/// `BUFFERS.write()`.
++struct RangeFilter {
++    min: AtomicU64,
++    max: AtomicU64,
++    /// 256-bit bloom filter over 64 KiB aligned blocks (`addr >> 16`).
++    bloom: [AtomicU64; 4],
++    /// Set if any recorded view spans more than `BLOOM_MAX_BLOCKS` blocks,
++    /// falling back to `(min, max)` bounds.
++    wide: AtomicBool,
++}
++
++impl RangeFilter {
++    const BLOCK_SHIFT: u32 = 16;
++    const BLOOM_MAX_BLOCKS: u64 = 8;
++    const QUERY_MAX_BLOCKS: u64 = 64;
++
++    const fn new() -> Self {
++        Self {
++            min: AtomicU64::new(u64::MAX),
++            max: AtomicU64::new(0),
++            bloom: [const { AtomicU64::new(0) }; 4],
++            wide: AtomicBool::new(false),
++        }
++    }
++
++    #[inline]
++    fn block_bit(block: u64) -> (usize, u64) {
++        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
++        ((h >> 6) as usize, 1u64 << (h & 63))
++    }
++
++    fn record(&self, start: u64, end: u64) {
++        if end <= start {
++            return;
++        }
++        if start < self.min.load(SeqCst) {
++            self.min.fetch_min(start, SeqCst);
++        }
++        if end > self.max.load(SeqCst) {
++            self.max.fetch_max(end, SeqCst);
++        }
++        let first = start >> Self::BLOCK_SHIFT;
++        let last = (end - 1) >> Self::BLOCK_SHIFT;
++        if last - first >= Self::BLOOM_MAX_BLOCKS {
++            if !self.wide.load(SeqCst) {
++                self.wide.store(true, SeqCst);
++            }
++            return;
++        }
++        if self.wide.load(Relaxed) {
++            return;
++        }
++        for b in first..=last {
++            let (word, bit) = Self::block_bit(b);
++            if self.bloom[word].load(SeqCst) & bit == 0 {
++                self.bloom[word].fetch_or(bit, SeqCst);
++            }
++        }
++    }
++
++    fn may_meet(&self, start: u64, end: u64) -> bool {
++        if self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
++            return false;
++        }
++        if self.wide.load(SeqCst) {
++            return true;
++        }
++        let first = start >> Self::BLOCK_SHIFT;
++        let last = (end - 1) >> Self::BLOCK_SHIFT;
++        if last - first >= Self::QUERY_MAX_BLOCKS {
++            return true;
++        }
++        for b in first..=last {
++            let (word, bit) = Self::block_bit(b);
++            if self.bloom[word].load(SeqCst) & bit != 0 {
++                return true;
++            }
++        }
++        false
++    }
++}
++
+ pub(crate) struct FrameSet {
+     /// Its number, never 0 and never another set's: what a record that
+     /// carries one of its slots names it by.
+     serial: u64,
++    filter: RangeFilter,
+     inner: Mutex<SetInner>,
+ }
+ // SAFETY: D3D12 resources are free-threaded.
+@@ -299,6 +386,9 @@ unsafe impl Sync for FrameSet {}
+ struct SetInner {
+     slots: Vec<u32>,
+     resources: Vec<ID3D12Resource>,
++    /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
++    /// [`changed`] without chasing `Arc<Framed>` pointers.
++    ranges: Vec<(u64, u64, u32)>,
+     /// Its views, by their place in the set (what a record carries).
+     framed: Vec<Arc<Framed>>,
+ }
+@@ -319,7 +409,11 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
+ impl FrameSet {
+     fn new() -> Arc<Self> {
+         SETS[0].fetch_add(1, Relaxed);
+-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
++        let set = Arc::new(FrameSet {
++            serial: SERIALS.fetch_add(1, Relaxed),
++            filter: RangeFilter::new(),
++            inner: Mutex::default(),
++        });
+         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
+         open.retain(|s| s.strong_count() > 0);
+         open.push(Arc::downgrade(&set));
+@@ -333,17 +427,19 @@ impl FrameSet {
+     fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
+         use windows::core::Interface;
+         let slot = framed.slot;
++        let range = framed.range;
+         // Before it is among the set's views: a change that does not find
+         // it there, or that found its memory outside all the sets' views,
+         // was told before the making's check ([`Mine::frame`]).
+         // (Each only ever moves outward: one that holds the range already
+         // is left unwritten, as nearly every view finds it.)
+-        if framed.range.0 < FRAMED_FROM.load(SeqCst) {
+-            FRAMED_FROM.fetch_min(framed.range.0, SeqCst);
++        if range.0 < FRAMED_FROM.load(SeqCst) {
++            FRAMED_FROM.fetch_min(range.0, SeqCst);
+         }
+-        if framed.range.1 > FRAMED_TO.load(SeqCst) {
+-            FRAMED_TO.fetch_max(framed.range.1, SeqCst);
++        if range.1 > FRAMED_TO.load(SeqCst) {
++            FRAMED_TO.fetch_max(range.1, SeqCst);
+         }
++        self.filter.record(range.0, range.1);
+         let framed = Arc::new(framed);
+         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
+         heap.owner[slot as usize].store(self.serial, Release);
+@@ -354,6 +450,7 @@ impl FrameSet {
+         {
+             inner.resources.push(resource);
+         }
++        inner.ranges.push((range.0, range.1, slot));
+         inner.framed.push(framed.clone());
+         (framed, inner.framed.len() as u32 - 1)
+     }
+@@ -416,6 +513,18 @@ struct Order {
  
  static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
  
@@ -3009,6 +3162,317 @@ index f90af1ff..9b6c50f8 100644
  impl Order {
      /// What may be given back now: what ended with a stamp below every
      /// live list's serial (no list that could have found it is live).
+@@ -446,7 +555,7 @@ unsafe impl Send for Ended {}
+ impl Drop for Ended {
+     fn drop(&mut self) {
+         let Ended::Set(inner) = self else { return };
+-        let SetInner { slots, resources, framed } = std::mem::take(inner);
++        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
+         SETS[2].fetch_add(1, Relaxed);
+         SETS[3].fetch_add(slots.len() as u64, Relaxed);
+         if let Some(heap) = heap()
+@@ -655,13 +764,33 @@ pub(crate) fn changed(start: u64, end: u64) {
+         return;
+     }
+     let Some(heap) = heap() else { return };
+-    let sets: Vec<Arc<FrameSet>> =
+-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+-    for set in sets {
++    let mut stack_sets: [Option<Arc<FrameSet>>; 16] = [const { None }; 16];
++    let mut stack_len = 0usize;
++    let mut spill: Vec<Arc<FrameSet>> = Vec::new();
++    {
++        let open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
++        for weak in open.iter() {
++            if let Some(set) = weak.upgrade() {
++                if stack_len < stack_sets.len() {
++                    stack_sets[stack_len] = Some(set);
++                    stack_len += 1;
++                } else {
++                    spill.push(set);
++                }
++            }
++        }
++    }
++    for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
++        if !set.filter.may_meet(start, end) {
++            continue;
++        }
+         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+-        count_n(N::LookedFramed, inner.framed.len() as u64);
+-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
+-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
++        count_n(N::LookedFramed, inner.ranges.len() as u64);
++        for &(from, to, slot) in &inner.ranges {
++            if from < end
++                && start < to
++                && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
++            {
+                 moved_now();
+                 count(N::Cleared);
+             }
+@@ -2553,3 +2682,261 @@ pub(crate) fn line(frames: f64) {
+     );
+     ways::line(frames);
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn range_filter_never_has_false_negatives_across_edges_and_wide_ranges() {
++        let filter = RangeFilter::new();
++        assert!(!filter.may_meet(0, u64::MAX));
++
++        // Single-block and multi-block views (up to BLOOM_MAX_BLOCKS = 8).
++        let recorded = [
++            (0x10_0000u64, 0x10_0400u64),
++            (0x20_F000, 0x22_1000), // spans 3 blocks
++            (0x50_0000, 0x57_FFFF), // spans 8 blocks (max bloom)
++        ];
++        for &(a, b) in &recorded {
++            filter.record(a, b);
++        }
++        assert!(!filter.wide.load(Relaxed));
++
++        // Exact non-overlapping boundaries below min / above max must reject.
++        assert!(!filter.may_meet(0x0F_0000, 0x10_0000));
++        assert!(!filter.may_meet(0x57_FFFF, 0x60_0000));
++        // Every recorded range and sub-range/overlap must match.
++        for &(a, b) in &recorded {
++            assert!(filter.may_meet(a, b));
++            assert!(filter.may_meet(a.saturating_sub(16), a + 1));
++            assert!(filter.may_meet(b - 1, b + 16));
++            assert!(filter.may_meet((a + b) / 2, (a + b) / 2 + 1));
++        }
++        // Very wide query (> QUERY_MAX_BLOCKS) inside [min, max) must match.
++        assert!(filter.may_meet(0x10_0000, 0x58_0000));
++
++        // Disjoint hole in the middle that hashes to unset bloom bits should reject.
++        let rejected = (0x30u64..0x4Fu64)
++            .filter(|&blk| !filter.may_meet(blk << 16, (blk + 1) << 16))
++            .count();
++        assert!(rejected > 20, "expected bloom filter to reject most disjoint interior blocks, rejected {rejected}");
++
++        // Adding a >8-block view triggers `wide` fallback while preserving zero false negatives.
++        filter.record(0x80_0000, 0x90_0000);
++        assert!(filter.wide.load(Relaxed));
++        assert!(filter.may_meet(0x85_0000, 0x85_0100));
++        assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
++    }
++
++    #[test]
++    fn range_filter_matches_linear_oracle_under_random_queries() {
++        let mut seed = 0x1234_5678_9ABC_DEF0u64;
++        let mut next = || {
++            seed ^= seed >> 12;
++            seed ^= seed << 25;
++            seed ^= seed >> 27;
++            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
++        };
++        for _ in 0..16 {
++            let filter = RangeFilter::new();
++            let mut ranges = Vec::new();
++            for _ in 0..64 {
++                let start = (next() & 0x0FFF_FFF0) + 0x1_0000_0000;
++                let len = (next() % (256 * 1024)) + 1;
++                let end = start + len;
++                filter.record(start, end);
++                ranges.push((start, end));
++            }
++            for _ in 0..500 {
++                let q0 = (next() & 0x0FFF_FFF0) + 0x1_0000_0000;
++                let q1 = q0 + (next() % (128 * 1024)) + 1;
++                let overlaps = ranges.iter().any(|&(a, b)| a < q1 && q0 < b);
++                if overlaps {
++                    assert!(filter.may_meet(q0, q1), "false negative for {q0:#x}..{q1:#x}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn range_filter_seqcst_protocol_never_misses_concurrent_change() {
++        use std::sync::Barrier;
++        use std::sync::atomic::AtomicUsize;
++
++        let n = 4_000usize;
++        let filter = Arc::new(RangeFilter::new());
++        let ranges = Arc::new(Mutex::new(Vec::<(u64, u64, usize)>::with_capacity(n)));
++        let seq = Arc::new(AtomicU64::new(0));
++        let owners: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
++        let started = Arc::new(AtomicUsize::new(0));
++        let barrier = Arc::new(Barrier::new(2));
++        let mut must_invalidate = vec![false; n];
++
++        let (f2, r2, s2, o2, st2, b2) = (
++            filter.clone(),
++            ranges.clone(),
++            seq.clone(),
++            owners.clone(),
++            started.clone(),
++            barrier.clone(),
++        );
++        let changer = std::thread::spawn(move || {
++            b2.wait();
++            for i in 0..n {
++                // Pace against the producer so both threads race head-to-head on iteration `i`.
++                while st2.load(Acquire) <= i {
++                    std::hint::spin_loop();
++                }
++                let start = 0x1000_0000 + (i as u64) * 0x2_0000;
++                let end = start + 0x1000;
++                s2.fetch_add(1, SeqCst);
++                if f2.may_meet(start, end) {
++                    let g = r2.lock().unwrap();
++                    for &(a, b, slot) in g.iter() {
++                        if a < end && start < b {
++                            let _ = o2[slot].compare_exchange(1, 0, AcqRel, Relaxed);
++                        }
++                    }
++                }
++            }
++        });
++
++        barrier.wait();
++        for (i, must) in must_invalidate.iter_mut().enumerate() {
++            let start = 0x1000_0000 + (i as u64) * 0x2_0000;
++            let end = start + 0x1000;
++            let stamp = seq.load(SeqCst);
++            // Release changer for iteration `i` right after taking `stamp` so
++            // change `i` (seq `i + 1`) races directly with `record` + `push`.
++            started.store(i + 1, Release);
++            *must = stamp <= i as u64;
++            filter.record(start, end);
++            owners[i].store(1, Release);
++            ranges.lock().unwrap().push((start, end, i));
++            let now = seq.load(SeqCst);
++            if now != stamp && stamp <= i as u64 && now > i as u64 {
++                let _ = owners[i].compare_exchange(1, 0, AcqRel, Relaxed);
++            }
++        }
++        changer.join().unwrap();
++
++        let checked = must_invalidate.iter().filter(|&&m| m).count();
++        let leaked = owners
++            .iter()
++            .enumerate()
++            .filter(|&(i, o)| must_invalidate[i] && o.load(Acquire) != 0)
++            .count();
++        assert_eq!(checked, n, "every iteration must race after stamp");
++        assert_eq!(leaked, 0, "{leaked} of {checked} slots missed invalidation under concurrent record/changed");
++    }
++
++    #[test]
++    #[ignore = "benchmark"]
++    fn bench_frameset_changed_scan_vs_filter() {
++        use std::hint::black_box;
++        use std::time::Instant;
++
++        // Simulate 8 recording threads, each with 16,384 framed views in distinct 4 MiB transient arenas.
++        let sets = 8usize;
++        let per_set = 16_384usize;
++        let boxed: Vec<Vec<Arc<(u64, u64, u32)>>> = (0..sets)
++            .map(|t| {
++                let base = 0x1_0000_0000u64 + (t as u64) * 0x1000_0000;
++                (0..per_set)
++                    .map(|i| {
++                        let a = base + (i as u64) * 256;
++                        Arc::new((a, a + 256, i as u32))
++                    })
++                    .collect()
++            })
++            .collect();
++        let filters_and_ranges: Vec<(RangeFilter, Vec<(u64, u64, u32)>)> = boxed
++            .iter()
++            .map(|v| {
++                let f = RangeFilter::new();
++                let mut r = Vec::with_capacity(v.len());
++                for item in v {
++                    f.record(item.0, item.1);
++                    r.push(**item);
++                }
++                (f, r)
++            })
++            .collect();
++
++        let iters = 2_000usize;
++        // 1. Disjoint change inside global [FRAMED_FROM, FRAMED_TO) (between arena 3 and arena 4).
++        let (q_disjoint_a, q_disjoint_b) = (0x1_3800_0000u64, 0x1_3801_0000u64);
++        let t0 = Instant::now();
++        let mut hits_old = 0usize;
++        for _ in 0..iters {
++            for v in &boxed {
++                for f in v {
++                    if f.0 < q_disjoint_b && q_disjoint_a < f.1 {
++                        hits_old += 1;
++                    }
++                }
++            }
++        }
++        let dt_old_disjoint = t0.elapsed();
++
++        let t1 = Instant::now();
++        let mut hits_new = 0usize;
++        for _ in 0..iters {
++            for (filter, ranges) in &filters_and_ranges {
++                if !filter.may_meet(q_disjoint_a, q_disjoint_b) {
++                    continue;
++                }
++                for &(a, b, _) in ranges {
++                    if a < q_disjoint_b && q_disjoint_a < b {
++                        hits_new += 1;
++                    }
++                }
++            }
++        }
++        let dt_new_disjoint = t1.elapsed();
++        assert_eq!(black_box(hits_old), black_box(hits_new));
++
++        // 2. Overlapping change hitting 1 of 8 arenas.
++        let (q_hit_a, q_hit_b) = (0x1_2000_4000u64, 0x1_2000_5000u64);
++        let t2 = Instant::now();
++        let mut hits_old2 = 0usize;
++        for _ in 0..iters {
++            for v in &boxed {
++                for f in v {
++                    if f.0 < q_hit_b && q_hit_a < f.1 {
++                        hits_old2 += 1;
++                    }
++                }
++            }
++        }
++        let dt_old_hit = t2.elapsed();
++
++        let t3 = Instant::now();
++        let mut hits_new2 = 0usize;
++        for _ in 0..iters {
++            for (filter, ranges) in &filters_and_ranges {
++                if !filter.may_meet(q_hit_a, q_hit_b) {
++                    continue;
++                }
++                for &(a, b, _) in ranges {
++                    if a < q_hit_b && q_hit_a < b {
++                        hits_new2 += 1;
++                    }
++                }
++            }
++        }
++        let dt_new_hit = t3.elapsed();
++        assert_eq!(black_box(hits_old2), black_box(hits_new2));
++
++        eprintln!(
++            "stage::changed (8 sets x 16k): disjoint {:.1} us -> {:.3} us ({:.0}x) | 1-set hit {:.1} us -> {:.1} us ({:.1}x)",
++            dt_old_disjoint.as_secs_f64() * 1e6 / iters as f64,
++            dt_new_disjoint.as_secs_f64() * 1e6 / iters as f64,
++            dt_old_disjoint.as_secs_f64() / dt_new_disjoint.as_secs_f64(),
++            dt_old_hit.as_secs_f64() * 1e6 / iters as f64,
++            dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
++            dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
++        );
++    }
++}
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
 index e189f44c..32ea2e44 100644
 --- a/crates/larp-gpu/src/draw.rs
@@ -6338,6 +6802,18 @@ index 00000000..277e5008
 +        assert!(!linear(v.len(), &|i| v[i]));
 +    }
 +}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index c755eeef..03fdc4dd 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -128,6 +128,7 @@ pub mod streamed;
+ pub mod tablefill;
+ mod vmcalls;
+ mod watch;
++mod watch_reset;
+ pub mod wcheap;
+ pub mod wcdemand;
+ #[cfg(feature = "diagnostics")]
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
 index 3f813509..2e111f53 100644
 --- a/crates/larp-gpu/src/list.rs
@@ -6350,6 +6826,289 @@ index 3f813509..2e111f53 100644
              #[cfg(feature = "diagnostics")]
              crate::barriers::other_barrier(list);
              use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+diff --git a/crates/larp-gpu/src/object.rs b/crates/larp-gpu/src/object.rs
+index b247a040..9a6214e8 100644
+--- a/crates/larp-gpu/src/object.rs
++++ b/crates/larp-gpu/src/object.rs
+@@ -5,7 +5,7 @@
+ 
+ use std::collections::BTreeMap;
+ use std::sync::Mutex;
+-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+ 
+ pub type HRESULT = i32;
+ pub const S_OK: HRESULT = 0;
+@@ -148,7 +148,13 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) ->
+     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+         Ok(1) => {
+             let held = hold();
+-            private_data().retain(|&(object, _), _| object != this as usize);
++            let addr = this as usize;
++            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
++                remove_private_data(addr);
++            }
++            if NAMED_LEN.load(Ordering::Acquire) != 0 {
++                remove_title_name(addr);
++            }
+             // SAFETY: that was the last reference to a `Box<T>`.
+             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+             drop(held);
+@@ -161,11 +167,31 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) ->
+ 
+ /// Private data of every object, by object address and id.
+ static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
++static PRIVATE_LEN: AtomicUsize = AtomicUsize::new(0);
+ 
+ fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
+     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// Removes all private-data entries belonging to `addr` in O(log N + k)
++/// without scanning unrelated objects or allocating.
++fn remove_private_data_from(map: &mut BTreeMap<(usize, Iid), Vec<u8>>, addr: usize) -> usize {
++    let mut removed = 0usize;
++    let range = (addr, [0u8; 16])..=(addr, [u8::MAX; 16]);
++    while let Some(key) = map.range(range.clone()).next().map(|(&k, _)| k) {
++        map.remove(&key);
++        removed += 1;
++    }
++    removed
++}
++
++fn remove_private_data(addr: usize) {
++    let mut map = private_data();
++    if remove_private_data_from(&mut map, addr) != 0 {
++        PRIVATE_LEN.store(map.len(), Ordering::Release);
++    }
++}
++
+ extern "system" fn get_private_data(
+     this: This,
+     id: *const Iid,
+@@ -176,6 +202,10 @@ extern "system" fn get_private_data(
+     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
+         return E_INVALIDARG;
+     };
++    if PRIVATE_LEN.load(Ordering::Acquire) == 0 {
++        *size = 0;
++        return NOT_FOUND;
++    }
+     let map = private_data();
+     let Some(value) = map.get(&(this as usize, *id)) else {
+         *size = 0;
+@@ -213,6 +243,7 @@ extern "system" fn set_private_data(
+         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
+         map.insert((this as usize, id), value.to_vec());
+     }
++    PRIVATE_LEN.store(map.len(), Ordering::Release);
+     S_OK
+ }
+ 
+@@ -227,19 +258,38 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
+ 
+ /// The names the title gave its objects, by object, while host objects are
+ /// named (`crate::host::names_on`): each is taken by the naming of the
+-/// object's host copy ([`title_name`]).
++/// object's host copy ([`title_name`]) or cleared when the object is released.
+ static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
++static NAMED_LEN: AtomicUsize = AtomicUsize::new(0);
++
++fn remove_title_name(addr: usize) -> Option<String> {
++    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
++    let map = named.as_mut()?;
++    let removed = map.remove(&addr);
++    if removed.is_some() {
++        NAMED_LEN.store(map.len(), Ordering::Release);
++    }
++    removed
++}
+ 
+ /// The name the title gave object `this`, once: for the name of its host
+ /// copy. (Taken, not read: an object that ends with its name still here
+-/// would hand it to the next one made at its address.)
++/// is also cleared on release so it cannot alias a new object at the same
++/// address.)
+ pub(crate) fn title_name(this: This) -> Option<String> {
+-    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
++    if NAMED_LEN.load(Ordering::Acquire) == 0 {
++        return None;
++    }
++    remove_title_name(this as usize)
+ }
+ 
+ /// The object methods' name setter: names reach our log, and the host copy
+ /// made after it where host objects are named.
+ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
++    let names_on = crate::host::names_on();
++    if !names_on && !tracing::enabled!(tracing::Level::TRACE) {
++        return S_OK;
++    }
+     let name = if name.is_null() {
+         String::new()
+     } else {
+@@ -249,13 +299,15 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT
+         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
+     };
+     tracing::trace!(object = ?this, %name, "object: named");
+-    if crate::host::names_on() && !name.is_empty() {
++    if names_on && !name.is_empty() {
+         static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+         if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+             tracing::debug!(%name, "object names: the title names its objects, the first");
+         }
+         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+-        named.get_or_insert_default().insert(this as usize, name);
++        let map = named.get_or_insert_default();
++        map.insert(this as usize, name);
++        NAMED_LEN.store(map.len(), Ordering::Release);
+     }
+     S_OK
+ }
+@@ -391,3 +443,143 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
+     table[2] = release as *const ();
+     table
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[repr(C)]
++    struct Dummy {
++        header: Object,
++        value: u64,
++    }
++
++    static DUMMY_TABLE: Table<8> = Table([std::ptr::null(); 8]);
++
++    #[test]
++    fn remove_private_data_from_removes_only_target_object_entries() {
++        let mut map = BTreeMap::new();
++        let id_a = guid(1, 2, 3, [4; 8]);
++        let id_b = guid(5, 6, 7, [8; 8]);
++        let id_max = [u8::MAX; 16];
++        let id_zero = [0u8; 16];
++
++        map.insert((0x1000, id_a), vec![1]);
++        map.insert((0x2000, id_zero), vec![2]);
++        map.insert((0x2000, id_a), vec![3]);
++        map.insert((0x2000, id_b), vec![4]);
++        map.insert((0x2000, id_max), vec![5]);
++        map.insert((0x3000, id_a), vec![6]);
++
++        assert_eq!(remove_private_data_from(&mut map, 0x2000), 4);
++        assert_eq!(map.len(), 2);
++        assert_eq!(map.get(&(0x1000, id_a)).map(Vec::as_slice), Some(&[1][..]));
++        assert_eq!(map.get(&(0x3000, id_a)).map(Vec::as_slice), Some(&[6][..]));
++        assert_eq!(remove_private_data_from(&mut map, 0x2000), 0);
++    }
++
++    #[test]
++    fn release_boxed_cleans_up_private_data_and_stale_title_name() {
++        let obj = Box::into_raw(Box::new(Dummy {
++            header: Object::new(&DUMMY_TABLE),
++            value: 0xDEAD_BEEF,
++        }));
++        let this = obj.cast::<Object>() as This;
++        assert_eq!(add_ref(this), 1);
++
++        let id1 = guid(0x11, 0x22, 0x33, [0x44; 8]);
++        let id2 = guid(0x55, 0x66, 0x77, [0x88; 8]);
++        let payload = [1u8, 2, 3, 4];
++        assert_eq!(set_private_data(this, &id1, payload.len() as u32, payload.as_ptr()), S_OK);
++        assert_eq!(set_private_data(this, &id2, payload.len() as u32, payload.as_ptr()), S_OK);
++
++        // Insert a name directly into NAMED to verify release removes it even if host naming was off.
++        {
++            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
++            let map = named.get_or_insert_default();
++            map.insert(this as usize, String::from("transient_obj"));
++            NAMED_LEN.store(map.len(), Ordering::Release);
++        }
++
++        let mut len = 4u32;
++        let mut out = [0u8; 4];
++        assert_eq!(get_private_data(this, &id1, &mut len, out.as_mut_ptr()), S_OK);
++        assert_eq!(out, payload);
++
++        // Last release frees the object and removes both private data and stale title name.
++        assert_eq!(release_boxed::<Dummy>(this), 0);
++        assert_eq!(title_name(this), None);
++
++        let mut check_len = 4u32;
++        assert_eq!(get_private_data(this, &id1, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
++        assert_eq!(check_len, 0);
++        assert_eq!(get_private_data(this, &id2, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
++    }
++
++    #[test]
++    #[ignore]
++    fn bench_release_private_data_and_set_name() {
++        use std::hint::black_box;
++        use std::time::Instant;
++
++        // 1. O(N) retain vs O(log N + k) range removal when PRIVATE has 4,096 unrelated entries.
++        const ENTRIES: usize = 4_096;
++        const RELEASES: usize = 20_000;
++        let id = guid(0xAA, 0xBB, 0xCC, [0xDD; 8]);
++        let mut map_old = BTreeMap::new();
++        let mut map_new = BTreeMap::new();
++        for i in 0..ENTRIES {
++            let addr = 0x1000_0000 + i * 0x100;
++            map_old.insert((addr, id), vec![1u8; 8]);
++            map_new.insert((addr, id), vec![1u8; 8]);
++        }
++
++        let t0 = Instant::now();
++        for i in 0..RELEASES {
++            let miss_addr = 0x8000_0000 + i * 0x100;
++            map_old.retain(|&(object, _), _| object != miss_addr);
++        }
++        let retain_ms = t0.elapsed().as_secs_f64() * 1000.0;
++        black_box(map_old.len());
++
++        let t0 = Instant::now();
++        for i in 0..RELEASES {
++            let miss_addr = 0x8000_0000 + i * 0x100;
++            black_box(remove_private_data_from(&mut map_new, miss_addr));
++        }
++        let range_ms = t0.elapsed().as_secs_f64() * 1000.0;
++        black_box(map_new.len());
++
++        // 2. set_name fast-path vs UTF-16 walk + String allocation.
++        let utf16: Vec<u16> = "StreamingTexture_WorldChunk_0042_Mip0\0".encode_utf16().collect();
++        const SET_ITERS: usize = 500_000;
++
++        let t0 = Instant::now();
++        let mut sum = 0usize;
++        for _ in 0..SET_ITERS {
++            let p = utf16.as_ptr();
++            let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
++            let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
++            sum = sum.wrapping_add(s.len());
++        }
++        let alloc_ms = t0.elapsed().as_secs_f64() * 1000.0;
++        black_box(sum);
++
++        let t0 = Instant::now();
++        let mut hr_sum = 0i32;
++        for _ in 0..SET_ITERS {
++            hr_sum = hr_sum.wrapping_add(set_name(std::ptr::null(), utf16.as_ptr()));
++        }
++        let fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
++        black_box(hr_sum);
++
++        eprintln!(
++            "PRIVATE cleanup ({RELEASES} releases, {ENTRIES} entries): retain {retain_ms:.2} ms -> range {range_ms:.2} ms ({:.1}x)",
++            retain_ms / range_ms.max(0.001)
++        );
++        eprintln!(
++            "set_name ({SET_ITERS} calls, names_on=false): UTF-16+String {alloc_ms:.2} ms -> fast-path {fast_ms:.2} ms ({:.1}x)",
++            alloc_ms / fast_ms.max(0.001)
++        );
++    }
++}
 diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
 index 38a879db..842f51b0 100644
 --- a/crates/larp-gpu/src/pipeline.rs
@@ -8644,6 +9403,1013 @@ index ba0ea6d1..5b2f3942 100644
      #[test]
      #[ignore = "benchmark"]
      fn benchmark_range_set_vs_rwlock() {
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 6de34880..d5a61193 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -415,14 +415,10 @@ pub(crate) fn twin_resource<'a>(
+     if this.is_null() {
+         return None;
+     }
+-    let (_, twin) = hosted(this, true)?;
++    let twin = hosted_ref(this, true)?.1.as_ref()?;
+     #[cfg(feature = "diagnostics")]
+-    if let Some(t) = &twin {
+-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+-    }
+-    // SAFETY: as in `host_resource`: the twin lives as long as the host
+-    // copy, which a depth texture keeps until the title releases it.
+-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
++    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
++    Some(&twin.colour.texture)
+ }
+ 
+ /// The texture of the twin of the depth plane of `this`, a depth texture
+@@ -433,16 +429,12 @@ pub(crate) fn twin_plane_resource<'a>(
+     if this.is_null() {
+         return None;
+     }
+-    let (_, twin) = hosted(this, true)?;
+-    let twin = twin?;
++    let twin = hosted_ref(this, true)?.1.as_ref()?;
+     #[cfg(feature = "diagnostics")]
+     if twin.plane.is_some() {
+         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+     }
+-    // SAFETY: as in `twin_resource`.
+-    twin.plane
+-        .as_ref()
+-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
++    twin.plane.as_ref().map(|p| &p.texture)
+ }
+ 
+ /// The colour twin for a texture described by `desc` whose host copy is
+@@ -1189,9 +1181,14 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
+ /// with 12 GB. A title texture is memory the title has either way; its host
+ /// copy is the card's.
+ struct Hosted {
+-    /// The host copy (and twin) once made. Taken out again only when the
+-    /// title releases the resource.
+-    made: std::sync::Mutex<Option<Made>>,
++    /// The host copy (and twin) once made. Written at most once under
++    /// [`Self::making`] and taken out again only in [`Drop for Resource`]
++    /// once the title has released the resource.
++    made: std::sync::OnceLock<Made>,
++    /// Serializes first-time creation of [`Self::made`] and updates to
++    /// [`Self::evented`] so `crate::texevents::object_made` finishes before
++    /// any reader sees `made` populated.
++    making: std::sync::Mutex<()>,
+     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
+     /// state, the layout of that state) and clear value the title created
+     /// the texture with.
+@@ -1305,19 +1302,27 @@ fn evented_from_creation(this: This, kind: Creation) {
+     }
+     let address = r.data() as u64;
+     let size = footprint(&r.desc).map_or(0, |f| f.size);
++    if PLACED_TEXTURES_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
++        return;
++    }
+     let placed: Vec<usize> = PLACED_TEXTURES
+-        .lock()
++        .read()
+         .unwrap_or_else(|e| e.into_inner())
+-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+-        .map(|(_, &p)| p)
+-        .collect();
++        .all_at(address);
+     for p in placed {
+         let p = p as This;
+         if !within(p, size) {
+             continue;
+         }
+-        resource(p).host.evented.store(true, Relaxed);
+-        if let Some(host) = host_copy_made(p) {
++        // Serialize with `hosted_make` so `evented` cannot be missed while a
++        // host copy is being published.
++        let pr = resource(p);
++        let host = {
++            let _making = pr.host.making.lock().unwrap_or_else(|e| e.into_inner());
++            pr.host.evented.store(true, Relaxed);
++            pr.host.made.get().map(|(h, _)| h.clone())
++        };
++        if let Some(host) = host {
+             crate::texevents::object_made(p, &host);
+         }
+     }
+@@ -1346,8 +1351,9 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
+ /// unordered access), by the address of their memory: what a view the
+ /// title places in that memory in another format shows ([`alias_of`]). A
+ /// texture leaves the table before it is freed.
+-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+-    std::sync::Mutex::new(std::collections::BTreeMap::new());
++static TARGETS_AT: std::sync::LazyLock<std::sync::RwLock<crate::host::FastMap<u64, usize>>> =
++    std::sync::LazyLock::new(|| std::sync::RwLock::new(crate::host::FastMap::default()));
++static TARGETS_AT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
+ /// For `this`, a texture made for a view the title placed in memory
+ /// ([`texture_at`]): the title texture the host writes that lies in the
+@@ -1376,11 +1382,15 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
+         return None;
+     }
+     let r = resource(this);
+-    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
++    if !r.host.placed.load(Relaxed)
++        || !fills(&r.desc)
++        || !one_texture(&r.desc)
++        || TARGETS_AT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0
++    {
+         return None;
+     }
+     // Under the table's lock: a texture leaves it before it is freed.
+-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
++    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+     let other = *targets.get(&(r.data() as u64))? as This;
+     same_shape(&resource(other).desc, &r.desc).then_some(other)
+ }
+@@ -1434,11 +1444,14 @@ pub(crate) fn cast_at(
+     desc: &[u32; 14],
+     format: u32,
+ ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
++    if TARGETS_AT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
++        return None;
++    }
+     // SAFETY: 56 bytes in the description's layout.
+     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+     let written = {
+         // Under the table's lock: a texture leaves it before it is freed.
+-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
++        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+         let written = *targets.get(&address)? as This;
+         let w = &resource(written).desc;
+         if !crate::formatviews::pair(w.format, format) {
+@@ -1452,8 +1465,8 @@ pub(crate) fn cast_at(
+     // shortcut: as for `alias_of`'s answer, the texture is used after the
+     // table's lock is let go: the title releases a texture only after the
+     // lists that name it ran, and rewrites the views placed at it.
+-    match hosted(written, true) {
+-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
++    match hosted_ref(written, true) {
++        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy.clone()))),
+         _ => Some(Err(Left::NotCastable)),
+     }
+ }
+@@ -1528,90 +1541,107 @@ pub(crate) fn host_waits(this: This) -> bool {
+     let r = resource(this);
+     r.desc.dimension != BUFFER
+         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
++        && r.host.made.get().is_none()
+ }
+ 
+-/// The host side of title texture `this`: made now if it is not there and
+-/// `make` says so. `None` for buffers and for textures the host refuses.
+-fn hosted(this: This, make: bool) -> Option<Made> {
++/// The host side of title texture `this`: lock-free once made, else created
++/// once if `make` says so. `None` for buffers and for textures the host
++/// refuses.
++fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
+     use std::sync::atomic::Ordering::Relaxed;
+     let r = resource(this);
+     if r.desc.dimension == BUFFER {
+         return None;
+     }
+-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+-    if made.is_none() {
+-        if !make || r.host.refused.load(Relaxed) {
+-            return None;
+-        }
+-        let clear = r
+-            .host
+-            .clear
+-            .as_ref()
+-            .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+-        // In the layout the title created it with, as the host has that
+-        // layout (`crate::barriers`): the title's barriers of it start
+-        // there.
+-        let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
+-        // A title's object at an address may be a member of the alias
+-        // pool, placed in its heap (`crate::poolheap`).
+-        let at = match r.backing {
+-            Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
+-            _ => 0,
+-        };
+-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+-            r.host.refused.store(true, Relaxed);
+-            return None;
+-        };
+-        // Over the name `host_texture` gave it: the title's object, and the
+-        // name the title gave that, for a report of a fault on the card.
+-        crate::host::name(&texture, || {
+-            format!(
+-                "title texture {this:p} {}x{} f{} flags {:#x}{}",
+-                r.desc.width,
+-                r.desc.height,
+-                r.desc.format,
+-                r.desc.flags,
+-                crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
+-            )
+-        });
+-        let twin = twin_texture(&r.desc, &texture);
+-        // One line per depth texture with unordered access: its address is
+-        // the one target dumps and the captured frame's list of commands
+-        // name.
+-        if r.desc.flags & 6 == 6 {
+-            tracing::debug!(
+-                resource = ?this,
+-                desc = ?r.desc,
+-                twin = twin.is_some(),
+-                "depth textures: one with unordered access made"
+-            );
+-        }
+-        let mut host = HostTexture::new(texture, layout);
+-        host.filled = fills(&r.desc);
+-        if !casts.is_empty() {
+-            use crate::formatviews::{N, add};
+-            add(N::Made, 1);
+-            add(N::Alive, 1);
+-            add(N::AliveBytes, host.bytes);
+-            host.casts = casts;
+-        }
+-        COPIES_MADE.fetch_add(1, Relaxed);
+-        let host = std::sync::Arc::new(host);
+-        // A texture of the title's events: filled whole from title memory
+-        // now (what its last event left there), ahead of the next
+-        // submission, and fed from then on. Under the lock: a thread that
+-        // asks for the host copy finds it fed once its upload is queued.
+-        // So is one the host writes that the title wrote by a lock.
+-        if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
+-            crate::texevents::object_made(this, &host);
+-        }
+-        *made = Some((host, twin));
+-        // Slots the title wrote with views of it while it had no host copy
+-        // are made before the next submission runs.
+-        crate::descriptor::texture_made(this as usize);
++    if let Some(made) = r.host.made.get() {
++        return Some(made);
++    }
++    if !make || r.host.refused.load(Relaxed) {
++        return None;
++    }
++    hosted_make(this, r)
++}
++
++/// Cold path of [`hosted_ref`]: serializes first-time host texture creation
++/// under [`Hosted::making`] and publishes the result into [`Hosted::made`].
++#[cold]
++#[inline(never)]
++fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
++    use std::sync::atomic::Ordering::Relaxed;
++    let _making = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(made) = r.host.made.get() {
++        return Some(made);
+     }
+-    made.clone()
++    if r.host.refused.load(Relaxed) {
++        return None;
++    }
++    let clear = r
++        .host
++        .clear
++        .as_ref()
++        .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
++    // In the layout the title created it with, as the host has that
++    // layout (`crate::barriers`): the title's barriers of it start
++    // there.
++    let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
++    // A title's object at an address may be a member of the alias
++    // pool, placed in its heap (`crate::poolheap`).
++    let at = match r.backing {
++        Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
++        _ => 0,
++    };
++    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
++        r.host.refused.store(true, Relaxed);
++        return None;
++    };
++    // Over the name `host_texture` gave it: the title's object, and the
++    // name the title gave that, for a report of a fault on the card.
++    crate::host::name(&texture, || {
++        format!(
++            "title texture {this:p} {}x{} f{} flags {:#x}{}",
++            r.desc.width,
++            r.desc.height,
++            r.desc.format,
++            r.desc.flags,
++            crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
++        )
++    });
++    let twin = twin_texture(&r.desc, &texture);
++    // One line per depth texture with unordered access: its address is
++    // the one target dumps and the captured frame's list of commands
++    // name.
++    if r.desc.flags & 6 == 6 {
++        tracing::debug!(
++            resource = ?this,
++            desc = ?r.desc,
++            twin = twin.is_some(),
++            "depth textures: one with unordered access made"
++        );
++    }
++    let mut host = HostTexture::new(texture, layout);
++    host.filled = fills(&r.desc);
++    if !casts.is_empty() {
++        use crate::formatviews::{N, add};
++        add(N::Made, 1);
++        add(N::Alive, 1);
++        add(N::AliveBytes, host.bytes);
++        host.casts = casts;
++    }
++    COPIES_MADE.fetch_add(1, Relaxed);
++    let host = std::sync::Arc::new(host);
++    // A texture of the title's events: filled whole from title memory
++    // now (what its last event left there), ahead of the next
++    // submission, and fed from then on. Under `making`: a thread that
++    // asks for the host copy finds it fed once its upload is queued.
++    // So is one the host writes that the title wrote by a lock.
++    if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
++        crate::texevents::object_made(this, &host);
++    }
++    let _ = r.host.made.set((host, twin));
++    // Slots the title wrote with views of it while it had no host copy
++    // are made before the next submission runs.
++    crate::descriptor::texture_made(this as usize);
++    r.host.made.get()
+ }
+ 
+ /// A statement of the title's said the memory of texture `resource` written
+@@ -1626,7 +1656,7 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
+     all.contains(&(resource as usize))
+         && crate::descriptor::waits(resource as usize)
+         && host_waits(resource)
+-        && hosted(resource, true).is_some()
++        && hosted_ref(resource, true).is_some()
+ }
+ 
+ /// The host copy of title texture `this` if it is made, without making it
+@@ -1638,9 +1668,7 @@ pub(crate) fn host_made<'a>(
+     if this.is_null() {
+         return None;
+     }
+-    let (host, _) = hosted(this, false)?;
+-    // SAFETY: as in `host_resource`.
+-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
++    Some(&hosted_ref(this, false)?.0.texture)
+ }
+ 
+ /// For the memory line ([`Census::by`]): the kinds of title textures by
+@@ -1727,7 +1755,7 @@ pub(crate) fn census() -> Census {
+         let r = unsafe { &*(at as *const Resource) };
+         let start = r.data() as usize;
+         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
+-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++        let made = r.host.made.get();
+         if place == 0 {
+             let kind = match r.desc.flags {
+                 f if f & 2 != 0 => 0,
+@@ -1736,9 +1764,9 @@ pub(crate) fn census() -> Census {
+                 _ => 3,
+             };
+             let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
+-            c.pool_all.push((start, start + title, made.as_ref().map_or(0, |(host, _)| host.bytes), kind));
++            c.pool_all.push((start, start + title, made.map_or(0, |(host, _)| host.bytes), kind));
+         }
+-        match made.as_ref() {
++        match made {
+             Some((host, twin)) => {
+                 let kind = if host.filled { 4 } else { 0 };
+                 count[kind] += 1;
+@@ -1833,9 +1861,7 @@ pub(crate) fn census() -> Census {
+         let twin = r
+             .host
+             .made
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .as_ref()
++            .get()
+             .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+         c.largest.push((
+             bytes,
+@@ -2071,7 +2097,7 @@ fn shape_of(
+ /// How many textures placed in title memory have a resource of ours
+ /// (never released), for the memory lines.
+ pub(crate) fn placed_textures() -> u64 {
+-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
++    PLACED_TEXTURES_LEN.load(std::sync::atomic::Ordering::Relaxed) as u64
+ }
+ 
+ /// The host GPU's copy of a title resource, if it has one: made now if
+@@ -2083,10 +2109,7 @@ pub(crate) fn host_resource<'a>(
+     if this.is_null() {
+         return None;
+     }
+-    let (host, _) = hosted(this, true)?;
+-    // SAFETY: the resource holds the host copy until the title releases it
+-    // (lists and slots that name the texture hold it past that).
+-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
++    Some(&hosted_ref(this, true)?.0.texture)
+ }
+ 
+ /// A title texture's host copy, shared, for a list to hold.
+@@ -2094,17 +2117,17 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+     if this.is_null() {
+         return None;
+     }
+-    hosted(this, true).map(|made| made.0)
++    hosted_ref(this, true).map(|(host, _)| host.clone())
+ }
+ 
+ /// A title texture's host copy and twin, made now if this is its first use,
+-/// in one ask ([`hosted`]): what a use passes down to the steps that need
++/// in one ask ([`hosted_ref`]): what a use passes down to the steps that need
+ /// either. Asking is a use.
+ pub(crate) fn host_side(this: This) -> Option<Made> {
+     if this.is_null() {
+         return None;
+     }
+-    hosted(this, true)
++    hosted_ref(this, true).cloned()
+ }
+ 
+ /// Whether the host wrote texture `this` by a copy or resolve
+@@ -2126,7 +2149,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
+     if this.is_null() {
+         return None;
+     }
+-    resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed())
++    resource(this).host.made.get().map(|(h, _)| h.fed())
+ }
+ 
+ /// A title texture's host copy if it is made, without making it.
+@@ -2134,7 +2157,7 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>>
+     if this.is_null() {
+         return None;
+     }
+-    hosted(this, false).map(|made| made.0)
++    hosted_ref(this, false).map(|(host, _)| host.clone())
+ }
+ 
+ /// Whether `this` is one of our resources (a pointer the title hands back).
+@@ -2428,10 +2451,11 @@ fn hand_out_resource(
+         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+         textures().insert(at);
+         if !fills(&desc) {
+-            TARGETS_AT
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .insert(resource.data() as u64, at);
++            {
++                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
++                targets.insert(resource.data() as u64, at);
++                TARGETS_AT_LEN.store(targets.len(), std::sync::atomic::Ordering::Release);
++            }
+             object_changed(resource.data() as u64);
+         }
+     }
+@@ -2461,7 +2485,8 @@ fn new_resource(
+         heap_flags,
+         backing,
+         host: Hosted {
+-            made: std::sync::Mutex::new(None),
++            made: std::sync::OnceLock::new(),
++            making: std::sync::Mutex::new(()),
+             layout,
+             // SAFETY: the title passes a whole clear value (the format,
+             // then color or depth and stencil: 5 words) or null.
+@@ -2484,10 +2509,18 @@ impl Drop for Resource {
+             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
+             if !fills(&self.desc) {
+-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                 let at = self.data() as u64;
+-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+-                    targets.remove(&at);
++                let removed = {
++                    let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
++                    if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
++                        targets.remove(&at);
++                        TARGETS_AT_LEN.store(targets.len(), std::sync::atomic::Ordering::Release);
++                        true
++                    } else {
++                        false
++                    }
++                };
++                if removed {
+                     object_changed(at);
+                 }
+             }
+@@ -2497,23 +2530,28 @@ impl Drop for Resource {
+                 && self.desc.dimension != BUFFER
+                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+             {
+-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+-                if let Some(objects) = addressed.get_mut(&(at as u64)) {
+-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
+-                    objects.retain(|&o| o != this);
+-                    if objects.is_empty() {
+-                        addressed.remove(&(at as u64));
+-                        object_changed(at as u64);
++                let removed = {
++                    let mut addressed = ADDRESSED.write().unwrap_or_else(|e| e.into_inner());
++                    if let Some(objects) = addressed.get_mut(&(at as u64)) {
++                        let this = std::ptr::from_ref::<Resource>(self) as usize;
++                        objects.retain(|&o| o != this);
++                        if objects.is_empty() {
++                            addressed.remove(&(at as u64));
++                            ADDRESSED_LEN.store(addressed.len(), std::sync::atomic::Ordering::Release);
++                            true
++                        } else {
++                            false
++                        }
++                    } else {
++                        false
+                     }
++                };
++                if removed {
++                    object_changed(at as u64);
+                 }
+             }
+         }
+-        let made = self
+-            .host
+-            .made
+-            .get_mut()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .take();
++        let made = self.host.made.take();
+         #[cfg(feature = "diagnostics")]
+         if made
+             .as_ref()
+@@ -2759,7 +2797,11 @@ pub(crate) extern "system" fn create_at_address(
+     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
+         // SAFETY: on success the title's out pointer holds the resource.
+         let object = unsafe { out.read() } as usize;
+-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
++        {
++            let mut addressed = ADDRESSED.write().unwrap_or_else(|e| e.into_inner());
++            addressed.entry(address).or_default().push(object);
++            ADDRESSED_LEN.store(addressed.len(), std::sync::atomic::Ordering::Release);
++        }
+         object_changed(address);
+         evented_from_creation(object as This, Creation::Address);
+     }
+@@ -2805,9 +2847,9 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
+         creation_nodes: 1,
+         visible_nodes: 1,
+     };
+-    let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
++    let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
+     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+-    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
++    let _ = resource.host.made.set((host, None));
+     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
+     // (Refused, the object is dropped here, and names the handle no more.)
+     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+@@ -2816,8 +2858,9 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
+ /// Texture objects the title created at an address of its own
+ /// ([`create_at_address`]), by address while they live. A texture leaves
+ /// the table before it is freed.
+-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+-    std::sync::Mutex::new(std::collections::BTreeMap::new());
++static ADDRESSED: std::sync::LazyLock<std::sync::RwLock<crate::host::FastMap<u64, Vec<usize>>>> =
++    std::sync::LazyLock::new(|| std::sync::RwLock::new(crate::host::FastMap::default()));
++static ADDRESSED_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
+ /// A title texture whose memory starts at an address ([`textures_at`]).
+ pub(crate) struct AtAddress {
+@@ -2838,23 +2881,27 @@ pub(crate) struct AtAddress {
+ /// planes' write-back (`crate::texevents`): draws sample a plane through a
+ /// view the title placed at its address, so through the second kind.
+ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
++    use std::sync::atomic::Ordering::Acquire;
+     let at = |this: This, placed: bool| {
+         let r = resource(this);
+-        let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
++        let host = r.host.made.get().map(|(h, _)| h.clone());
+         AtAddress { resource: this, placed, desc: r.desc, host }
+     };
+     // Kept for the run ([`PLACED_TEXTURES`]).
+-    let placed: Vec<usize> = PLACED_TEXTURES
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+-        .map(|(_, &r)| r)
+-        .collect();
+-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
++    let mut found: Vec<AtAddress> = if PLACED_TEXTURES_LEN.load(Acquire) != 0 {
++        let placed = PLACED_TEXTURES
++            .read()
++            .unwrap_or_else(|e| e.into_inner())
++            .all_at(address);
++        placed.into_iter().map(|r| at(r as This, true)).collect()
++    } else {
++        Vec::new()
++    };
+     // Under the table's lock: a texture leaves it before it is freed.
+-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+-    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
+-    drop(addressed);
++    if ADDRESSED_LEN.load(Acquire) != 0 {
++        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
++        found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
++    }
+     found.retain(|t| fills(&t.desc));
+     found
+ }
+@@ -2865,13 +2912,20 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
+ /// of such memory shows that object's contents, whose events are the
+ /// object's (`crate::texevents`).
+ pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
+-    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
++    use std::sync::atomic::Ordering::Acquire;
++    if TARGETS_AT_LEN.load(Acquire) != 0
++        && TARGETS_AT
++            .read()
++            .unwrap_or_else(|e| e.into_inner())
++            .contains_key(&address)
++    {
+         return Some(ObjectAt::HostWritten);
+     }
+-    ADDRESSED
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .contains_key(&address)
++    (ADDRESSED_LEN.load(Acquire) != 0
++        && ADDRESSED
++            .read()
++            .unwrap_or_else(|e| e.into_inner())
++            .contains_key(&address))
+         .then_some(ObjectAt::Created)
+ }
+ 
+@@ -2887,8 +2941,8 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
+     let one = |this: This| {
+         let r = resource(this);
+         let d = &r.desc;
+-        // (Not asked through `hosted`: looking is no use.)
+-        let fed = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed());
++        // (Not asked through `hosted_ref`: looking is no use.)
++        let fed = r.host.made.get().map(|(h, _)| h.fed());
+         let host = match fed {
+             None => "none",
+             Some(true) => "fed",
+@@ -2930,17 +2984,15 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
+         }
+     }
+     {
+-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
++        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
+         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
+             let _ = write!(out, "; object {}", one(o as This));
+         }
+     }
+     let placed: Vec<usize> = PLACED_TEXTURES
+-        .lock()
++        .read()
+         .unwrap_or_else(|e| e.into_inner())
+-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+-        .map(|(_, &p)| p)
+-        .collect();
++        .all_at(address);
+     for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
+         let _ = write!(out, "; for placed views {}", one(p as This));
+     }
+@@ -3017,14 +3069,52 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
+     host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+ }
+ 
++/// Append-only index of placed textures keyed by `address`, with per-address
++/// description list for exact `(address, desc)` and address-prefix lookups in
++/// O(1) without hashing or comparing 64-byte tree keys on every probe.
++#[derive(Default)]
++struct PlacedTable {
++    by_address: crate::host::FastMap<u64, Vec<([u32; 14], usize)>>,
++    total: usize,
++}
++
++impl PlacedTable {
++    fn get(&self, address: u64, desc: &[u32; 14]) -> Option<usize> {
++        let list = self.by_address.get(&address)?;
++        list.iter().find_map(|(d, r)| (d == desc).then_some(*r))
++    }
++
++    fn all_at(&self, address: u64) -> Vec<usize> {
++        self.by_address
++            .get(&address)
++            .map(|list| list.iter().map(|&(_, r)| r).collect())
++            .unwrap_or_default()
++    }
++
++    fn insert(&mut self, address: u64, desc: [u32; 14], resource: usize) {
++        let list = self.by_address.entry(address).or_default();
++        if let Some((_, slot)) = list.iter_mut().find(|(d, _)| d == &desc) {
++            *slot = resource;
++            return;
++        }
++        list.push((desc, resource));
++        self.total += 1;
++    }
++
++    fn len(&self) -> usize {
++        self.total
++    }
++}
++
+ /// Textures the title placed in its own memory and views without a
+ /// resource object (device 0x230, the title's streamed and
+ /// interface textures), by address and description: a resource at that
+ /// address, made the first time a draw reads one.
+ /// The resource is kept for the run (views and lists name its address),
+ /// and so is its host texture once made.
+-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+-    std::sync::Mutex::new(std::collections::BTreeMap::new());
++static PLACED_TEXTURES: std::sync::LazyLock<std::sync::RwLock<PlacedTable>> =
++    std::sync::LazyLock::new(|| std::sync::RwLock::new(PlacedTable::default()));
++static PLACED_TEXTURES_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
+ /// The placed textures asked for with filler words set, as asked
+ /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
+@@ -3213,8 +3303,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+ /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
+ /// canonicalized `desc` from [`placed_desc_key`]).
+ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(&r) = map.get(&(address, *desc)) {
++    if PLACED_TEXTURES_LEN.load(std::sync::atomic::Ordering::Acquire) != 0
++        && let Some(r) = PLACED_TEXTURES
++            .read()
++            .unwrap_or_else(|e| e.into_inner())
++            .get(address, desc)
++    {
+         return Some(r as This);
+     }
+     // SAFETY: 56 bytes in the description's layout.
+@@ -3222,6 +3316,10 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+     if d.dimension == BUFFER {
+         return None;
+     }
++    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
++    if let Some(r) = map.get(address, desc) {
++        return Some(r as This);
++    }
+     let mut out = std::ptr::null();
+     let made = create_at_address(
+         std::ptr::null(),
+@@ -3235,7 +3333,8 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+     if made != S_OK {
+         return None;
+     }
+-    map.insert((address, *desc), out as usize);
++    map.insert(address, *desc, out as usize);
++    PLACED_TEXTURES_LEN.store(map.len(), std::sync::atomic::Ordering::Release);
+     crate::texture::placed_in_host_written(address, desc);
+     resource(out)
+         .host
+@@ -3243,9 +3342,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+         .store(true, std::sync::atomic::Ordering::Relaxed);
+     // Views placed at the memory of the title's own object there show what
+     // that object's events put there: so does this texture's host copy.
+-    if fills(&d) {
++    if fills(&d) && ADDRESSED_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+         let covered = ADDRESSED
+-            .lock()
++            .read()
+             .unwrap_or_else(|e| e.into_inner())
+             .get(&address)
+             .into_iter()
+@@ -3572,4 +3671,233 @@ mod texture_at_cache_tests {
+         assert_eq!(cache.entries.len(), 1);
+         assert_eq!(misses, 5);
+     }
++
++    #[test]
++    fn placed_table_handles_multi_desc_per_address_and_exact_len() {
++        let mut table = PlacedTable::default();
++        assert_eq!(table.len(), 0);
++        assert!(table.all_at(0x1000).is_empty());
++
++        let mut desc_a = [0u32; 14];
++        desc_a[0] = 3;
++        desc_a[2] = 512;
++        let mut desc_b = desc_a;
++        desc_b[2] = 1024;
++
++        table.insert(0x1000, desc_a, 0xA1);
++        table.insert(0x1000, desc_b, 0xB2);
++        table.insert(0x2000, desc_a, 0xC3);
++        assert_eq!(table.len(), 3);
++
++        assert_eq!(table.get(0x1000, &desc_a), Some(0xA1));
++        assert_eq!(table.get(0x1000, &desc_b), Some(0xB2));
++        assert_eq!(table.get(0x2000, &desc_a), Some(0xC3));
++        assert_eq!(table.get(0x2000, &desc_b), None);
++        assert_eq!(table.get(0x3000, &desc_a), None);
++
++        let mut at_1000 = table.all_at(0x1000);
++        at_1000.sort_unstable();
++        assert_eq!(at_1000, vec![0xA1, 0xB2]);
++        assert_eq!(table.all_at(0x2000), vec![0xC3]);
++
++        // Re-inserting an existing (address, desc) pair updates in place without inflating len.
++        table.insert(0x1000, desc_a, 0xA9);
++        assert_eq!(table.len(), 3);
++        assert_eq!(table.get(0x1000, &desc_a), Some(0xA9));
++    }
++
++    #[test]
++    fn hosted_oncelock_initializes_once_under_contention_and_takes_on_drop() {
++        use std::sync::{
++            Arc, Barrier, Mutex, OnceLock,
++            atomic::{AtomicUsize, Ordering},
++        };
++
++        struct Slot {
++            made: OnceLock<Arc<usize>>,
++            making: Mutex<()>,
++        }
++
++        let slot = Arc::new(Slot {
++            made: OnceLock::new(),
++            making: Mutex::new(()),
++        });
++        let inits = Arc::new(AtomicUsize::new(0));
++        let barrier = Arc::new(Barrier::new(8));
++
++        let handles: Vec<_> = (0..8)
++            .map(|_| {
++                let slot = slot.clone();
++                let inits = inits.clone();
++                let barrier = barrier.clone();
++                std::thread::spawn(move || {
++                    barrier.wait();
++                    let val = if let Some(v) = slot.made.get() {
++                        v
++                    } else {
++                        let _g = slot.making.lock().unwrap();
++                        if let Some(v) = slot.made.get() {
++                            v
++                        } else {
++                            let id = inits.fetch_add(1, Ordering::Relaxed) + 1;
++                            let _ = slot.made.set(Arc::new(id));
++                            slot.made.get().unwrap()
++                        }
++                    };
++                    **val
++                })
++            })
++            .collect();
++
++        for h in handles {
++            assert_eq!(h.join().unwrap(), 1);
++        }
++        assert_eq!(inits.load(Ordering::Relaxed), 1);
++
++        let mut owned = Arc::try_unwrap(slot).ok().unwrap();
++        let taken = owned.made.take();
++        assert_eq!(taken.as_deref(), Some(&1));
++        assert!(owned.made.get().is_none());
++    }
++
++    #[test]
++    #[ignore]
++    fn bench_hosted_and_placed_table_multithreaded() {
++        use std::collections::BTreeMap;
++        use std::hint::black_box;
++        use std::sync::{Arc, Barrier, Mutex, OnceLock, RwLock};
++        use std::time::Instant;
++
++        const THREADS: usize = 8;
++        const ITERS: usize = 500_000;
++
++        // 1. Hosted::made: Mutex<Option<Made>> vs OnceLock<Made>
++        let old_made = Arc::new(Mutex::new(Some((Arc::new(42u64), Some(Arc::new(99u64))))));
++        let b = Arc::new(Barrier::new(THREADS));
++        let t0 = Instant::now();
++        let hs: Vec<_> = (0..THREADS)
++            .map(|_| {
++                let m = old_made.clone();
++                let b = b.clone();
++                std::thread::spawn(move || {
++                    b.wait();
++                    let mut sum = 0u64;
++                    for _ in 0..ITERS {
++                        let pair = m.lock().unwrap().clone().unwrap();
++                        sum = sum.wrapping_add(*pair.0);
++                    }
++                    black_box(sum);
++                })
++            })
++            .collect();
++        for h in hs {
++            h.join().unwrap();
++        }
++        let old_hosted_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        let new_made = Arc::new(OnceLock::new());
++        let _ = new_made.set((Arc::new(42u64), Some(Arc::new(99u64))));
++        let b = Arc::new(Barrier::new(THREADS));
++        let t0 = Instant::now();
++        let hs: Vec<_> = (0..THREADS)
++            .map(|_| {
++                let m = new_made.clone();
++                let b = b.clone();
++                std::thread::spawn(move || {
++                    b.wait();
++                    let mut sum = 0u64;
++                    for _ in 0..ITERS {
++                        let pair = m.get().unwrap();
++                        sum = sum.wrapping_add(*pair.0);
++                    }
++                    black_box(sum);
++                })
++            })
++            .collect();
++        for h in hs {
++            h.join().unwrap();
++        }
++        let new_hosted_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        // 2. PLACED_TEXTURES: Mutex<BTreeMap<(u64, [u32; 14]), usize>> vs RwLock<PlacedTable>
++        const ENTRIES: usize = 8_192;
++        let mut old_map = BTreeMap::new();
++        let mut new_table = PlacedTable::default();
++        let mut keys = Vec::with_capacity(ENTRIES);
++        for i in 0..ENTRIES {
++            let addr = 0x1_0000_0000u64 + (i as u64) * 0x10000;
++            let mut desc = [0u32; 14];
++            desc[0] = 3;
++            desc[2] = 512 + (i as u32 % 4) * 256;
++            desc[4] = 71;
++            old_map.insert((addr, desc), i + 1);
++            new_table.insert(addr, desc, i + 1);
++            keys.push((addr, desc));
++        }
++        let keys = Arc::new(keys);
++        let old_map = Arc::new(Mutex::new(old_map));
++        let new_table = Arc::new(RwLock::new(new_table));
++
++        let b = Arc::new(Barrier::new(THREADS));
++        let t0 = Instant::now();
++        let hs: Vec<_> = (0..THREADS)
++            .map(|tid| {
++                let m = old_map.clone();
++                let keys = keys.clone();
++                let b = b.clone();
++                std::thread::spawn(move || {
++                    b.wait();
++                    let mut sum = 0usize;
++                    for i in 0..(ITERS / 2) {
++                        let k = &keys[(i * 7 + tid * 31) % ENTRIES];
++                        let guard = m.lock().unwrap();
++                        if let Some(&v) = guard.get(k) {
++                            sum = sum.wrapping_add(v);
++                        }
++                    }
++                    black_box(sum);
++                })
++            })
++            .collect();
++        for h in hs {
++            h.join().unwrap();
++        }
++        let old_placed_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        let b = Arc::new(Barrier::new(THREADS));
++        let t0 = Instant::now();
++        let hs: Vec<_> = (0..THREADS)
++            .map(|tid| {
++                let m = new_table.clone();
++                let keys = keys.clone();
++                let b = b.clone();
++                std::thread::spawn(move || {
++                    b.wait();
++                    let mut sum = 0usize;
++                    for i in 0..(ITERS / 2) {
++                        let (addr, ref desc) = keys[(i * 7 + tid * 31) % ENTRIES];
++                        let guard = m.read().unwrap();
++                        if let Some(v) = guard.get(addr, desc) {
++                            sum = sum.wrapping_add(v);
++                        }
++                    }
++                    black_box(sum);
++                })
++            })
++            .collect();
++        for h in hs {
++            h.join().unwrap();
++        }
++        let new_placed_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        eprintln!(
++            "Hosted::made (8t x {ITERS}): Mutex+ArcClone {old_hosted_ms:.2} ms -> OnceLock ref {new_hosted_ms:.2} ms ({:.1}x)",
++            old_hosted_ms / new_hosted_ms.max(0.001)
++        );
++        eprintln!(
++            "PLACED_TEXTURES (8t x {}, {ENTRIES} entries): Mutex<BTreeMap> {old_placed_ms:.2} ms -> RwLock<PlacedTable> {new_placed_ms:.2} ms ({:.1}x)",
++            ITERS / 2,
++            old_placed_ms / new_placed_ms.max(0.001)
++        );
++    }
+ }
 diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
 index 9a19f773..11086790 100644
 --- a/crates/larp-gpu/src/rt.rs
@@ -9631,6 +11397,319 @@ index 9a19f773..11086790 100644
 +        }
 +    }
  }
+diff --git a/crates/larp-gpu/src/stall.rs b/crates/larp-gpu/src/stall.rs
+index dc6fb825..8fb8ca61 100644
+--- a/crates/larp-gpu/src/stall.rs
++++ b/crates/larp-gpu/src/stall.rs
+@@ -102,16 +102,22 @@ static SLOT: [Slot; SLOTS] = [const {
+     }
+ }; SLOTS];
+ 
++/// A 64-byte cache-line-aligned atomic counter so read-mostly statics
++/// (like [`COARSE`]) never share a cache line with frequently mutated ones
++/// (like [`TAKER`]).
++#[repr(align(64))]
++struct AlignedU64(AtomicU64);
++
+ /// The process's clock in milliseconds ([`now_ms`]) as the thread that
+ /// watches for stalls last read it (every 100 ms): what a note stores,
+ /// with no clock read of its own. One run: 8,346 notes and 26,239 locks
+ /// taken a frame, each with a read of the clock.
+-static COARSE: AtomicU64 = AtomicU64::new(0);
++static COARSE: AlignedU64 = AlignedU64(AtomicU64::new(0));
+ 
+ /// [`COARSE`], or the clock itself while nothing keeps it (the watching
+ /// thread not started, or `LARP_STALL_S=0`).
+ fn coarse() -> u64 {
+-    match COARSE.load(Relaxed) {
++    match COARSE.0.load(Relaxed) {
+         0 => now_ms(),
+         at => at,
+     }
+@@ -121,6 +127,8 @@ static TAKEN: AtomicU32 = AtomicU32::new(0);
+ thread_local! {
+     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
+     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
++    /// Cached OS thread id (0: not queried yet; Windows TIDs are non-zero).
++    static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+ }
+ 
+ fn now_ms() -> u64 {
+@@ -128,11 +136,24 @@ fn now_ms() -> u64 {
+     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+ }
+ 
+-fn thread_id() -> u32 {
++fn os_thread_id() -> u32 {
+     // SAFETY: a plain query.
+     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+ }
+ 
++fn thread_id() -> u32 {
++    TID.try_with(|cell| {
++        let tid = cell.get();
++        if tid != 0 {
++            return tid;
++        }
++        let tid = os_thread_id();
++        cell.set(tid);
++        tid
++    })
++    .unwrap_or_else(|_| os_thread_id())
++}
++
+ fn slot() -> Option<&'static Slot> {
+     let i = MINE.try_with(|m| {
+         if m.get() == u32::MAX {
+@@ -149,7 +170,7 @@ fn slot() -> Option<&'static Slot> {
+ 
+ /// What [`doing`] returns: puts the slot back as it was when dropped.
+ pub(crate) struct Noted {
+-    before: Option<(u32, u64, u64)>,
++    before: Option<(&'static Slot, u32, u64, u64)>,
+     /// The profiler's zone of it (`larp_tracy`).
+     #[allow(dead_code)]
+     zone: larp_tracy::Zone,
+@@ -179,7 +200,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
+ 
+ impl Drop for Noted {
+     fn drop(&mut self) {
+-        if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
++        if let Some((s, what, arg, since)) = self.before {
+             s.what.store(what, Relaxed);
+             s.arg.store(arg, Relaxed);
+             s.since.store(since, Relaxed);
+@@ -197,7 +218,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
+     };
+     #[cfg(feature = "diagnostics")]
+     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
+-    let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
++    let before = (s, s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
+     s.arg.store(arg, Relaxed);
+     s.since.store(coarse(), Relaxed);
+     s.what.store(what as u32, Relaxed);
+@@ -216,9 +237,29 @@ pub(crate) fn notes() -> [u64; 2] {
+     })
+ }
+ 
++/// Last lock taker record on its own 64-byte cache line so concurrent
++/// updates to the guards' lock (`TAKER[0]`) and the journal's lock
++/// (`TAKER[1]`) never false-share a cache line.
++#[repr(align(64))]
++pub(crate) struct Taker {
++    thread: AtomicU64,
++    at: AtomicU64,
++}
++
++const _: () = {
++    assert!(std::mem::size_of::<Taker>() == 64);
++    assert!(std::mem::align_of::<Taker>() == 64);
++    assert!(std::mem::align_of::<AlignedU64>() == 64);
++};
++
+ /// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
+ /// the journal's), and when ([`COARSE`]).
+-pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
++pub(crate) static TAKER: [Taker; 2] = [const {
++    Taker {
++        thread: AtomicU64::new(0),
++        at: AtomicU64::new(0),
++    }
++}; 2];
+ 
+ /// This thread took lock `which` of [`TAKER`]. Stored only where it
+ /// changes: a thread that takes the lock again and again within the same
+@@ -229,11 +270,12 @@ pub(crate) fn took(which: usize) {
+         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+     }
+     let (thread, at) = (u64::from(thread_id()), coarse());
+-    if TAKER[which][0].load(Relaxed) != thread {
+-        TAKER[which][0].store(thread, Relaxed);
++    let taker = &TAKER[which];
++    if taker.thread.load(Relaxed) != thread {
++        taker.thread.store(thread, Relaxed);
+     }
+-    if TAKER[which][1].load(Relaxed) != at {
+-        TAKER[which][1].store(at, Relaxed);
++    if taker.at.load(Relaxed) != at {
++        taker.at.store(at, Relaxed);
+     }
+ }
+ 
+@@ -253,7 +295,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::parse_stall_s;
++    use super::*;
+ 
+     #[test]
+     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
+@@ -264,6 +306,137 @@ mod tests {
+         assert_eq!(parse_stall_s(Some("soon")), 20);
+         assert_eq!(parse_stall_s(Some("-1")), 20);
+     }
++
++    #[test]
++    fn taker_slots_and_coarse_occupy_distinct_cache_lines() {
++        let t0 = std::ptr::from_ref(&TAKER[0]) as usize;
++        let t1 = std::ptr::from_ref(&TAKER[1]) as usize;
++        let c = std::ptr::from_ref(&COARSE) as usize;
++        assert_eq!(t0 % 64, 0);
++        assert_eq!(t1 % 64, 0);
++        assert_eq!(c % 64, 0);
++        assert_eq!(t1 - t0, 64);
++        assert_ne!(c / 64, t0 / 64);
++        assert_ne!(c / 64, t1 / 64);
++    }
++
++    #[test]
++    fn cached_thread_id_matches_os_across_threads() {
++        let handles: Vec<_> = (0..4)
++            .map(|_| {
++                std::thread::spawn(|| {
++                    let expected = os_thread_id();
++                    assert_ne!(expected, 0);
++                    assert_eq!(thread_id(), expected);
++                    assert_eq!(thread_id(), expected);
++                    expected
++                })
++            })
++            .collect();
++        let mut tids = Vec::new();
++        for h in handles {
++            tids.push(h.join().unwrap());
++        }
++        tids.sort_unstable();
++        tids.dedup();
++        assert_eq!(tids.len(), 4);
++    }
++
++    #[test]
++    fn doing_restores_nested_slot_state_and_took_records_tid() {
++        let outer = doing(Doing::CardWait, 0x1111);
++        let s = slot().expect("test thread gets a stall slot");
++        assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::CardWait);
++        assert_eq!(s.arg.load(Relaxed), 0x1111);
++        {
++            let _inner = doing(Doing::PipelineWait, 0x2222);
++            assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::PipelineWait);
++            assert_eq!(s.arg.load(Relaxed), 0x2222);
++        }
++        assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::CardWait);
++        assert_eq!(s.arg.load(Relaxed), 0x1111);
++        drop(outer);
++        assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::Nothing);
++
++        took(0);
++        assert_eq!(TAKER[0].thread.load(Relaxed), u64::from(thread_id()));
++    }
++
++    #[test]
++    #[ignore]
++    fn bench_taker_false_sharing_and_tid() {
++        use std::sync::{Arc, Barrier};
++        use std::time::Instant;
++
++        const ITERS: usize = 5_000_000;
++        COARSE.0.store(12345, Relaxed);
++
++        // Old layout: two takers in the same 64-byte cache line + OS GetCurrentThreadId each call.
++        let packed = Arc::new([[AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]]);
++        let b = Arc::new(Barrier::new(4));
++        let t0 = Instant::now();
++        let hs: Vec<_> = (0..4)
++            .map(|tid| {
++                let p = packed.clone();
++                let b = b.clone();
++                let which = tid % 2;
++                std::thread::spawn(move || {
++                    b.wait();
++                    for i in 0..ITERS {
++                        let t = u64::from(os_thread_id()) ^ ((i & 1) as u64);
++                        let at = coarse();
++                        if p[which][0].load(Relaxed) != t {
++                            p[which][0].store(t, Relaxed);
++                        }
++                        if p[which][1].load(Relaxed) != at {
++                            p[which][1].store(at, Relaxed);
++                        }
++                    }
++                })
++            })
++            .collect();
++        for h in hs {
++            h.join().unwrap();
++        }
++        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        // New layout: cache-line-aligned Taker + TLS-cached thread_id.
++        let padded = Arc::new([
++            Taker { thread: AtomicU64::new(0), at: AtomicU64::new(0) },
++            Taker { thread: AtomicU64::new(0), at: AtomicU64::new(0) },
++        ]);
++        let b = Arc::new(Barrier::new(4));
++        let t0 = Instant::now();
++        let hs: Vec<_> = (0..4)
++            .map(|tid| {
++                let p = padded.clone();
++                let b = b.clone();
++                let which = tid % 2;
++                std::thread::spawn(move || {
++                    b.wait();
++                    for i in 0..ITERS {
++                        let t = u64::from(thread_id()) ^ ((i & 1) as u64);
++                        let at = coarse();
++                        if p[which].thread.load(Relaxed) != t {
++                            p[which].thread.store(t, Relaxed);
++                        }
++                        if p[which].at.load(Relaxed) != at {
++                            p[which].at.store(at, Relaxed);
++                        }
++                    }
++                })
++            })
++            .collect();
++        for h in hs {
++            h.join().unwrap();
++        }
++        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        eprintln!(
++            "stall::took (4t x {ITERS}, 2 locks): packed+Win32 {old_ms:.2} ms -> padded+TLS {new_ms:.2} ms ({:.2}x)",
++            old_ms / new_ms.max(0.001)
++        );
++    }
+ }
+ 
+ /// Starts the thread that watches for stalls, once.
+@@ -273,7 +446,7 @@ pub(crate) fn start() {
+         return;
+     }
+     ONCE.call_once(|| {
+-        COARSE.store(now_ms(), Relaxed);
++        COARSE.0.store(now_ms(), Relaxed);
+         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
+             let mut frame = crate::frame::current();
+             let mut since = std::time::Instant::now();
+@@ -282,7 +455,7 @@ pub(crate) fn start() {
+             let mut said = 0;
+             loop {
+                 std::thread::sleep(std::time::Duration::from_millis(100));
+-                COARSE.store(now_ms(), Relaxed);
++                COARSE.0.store(now_ms(), Relaxed);
+                 crate::host::tick();
+                 let now = crate::frame::current();
+                 if now != frame {
+@@ -385,7 +558,7 @@ pub(crate) fn say(why: &str) {
+     let queues = crate::queue::held_report();
+     let locks = crate::watch::locks_state();
+     let taker = |w: usize| {
+-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
++        let (t, at) = (TAKER[w].thread.load(Relaxed), TAKER[w].at.load(Relaxed));
+         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
+     };
+     let head = format!(
 diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
 index 28da719c..41d97185 100644
 --- a/crates/larp-gpu/src/texheap.rs
@@ -9728,6 +11807,87 @@ index 28da719c..41d97185 100644
 +    // SAFETY: the allocator is live for the run.
 +    unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
  }
+diff --git a/crates/larp-gpu/src/watch.rs b/crates/larp-gpu/src/watch.rs
+index 1b0a9713..dfc4e2de 100644
+--- a/crates/larp-gpu/src/watch.rs
++++ b/crates/larp-gpu/src/watch.rs
+@@ -1,7 +1,9 @@
+ //! Which title memory the title wrote since a host copy took it (decision
+ //! 0007, "Copies of title memory"). The runtime reserves title GPU memory
+ //! with write watching (`larp-hle` xmem), so the kernel keeps a dirty bit
+-//! per 4 KiB page; asking for a range's written pages also clears them. Host
++//! per 4 KiB page; asking for a range's written pages also clears them. With
++//! `LARP_WATCH_NO_RESET=1` the asking clears nothing instead, and only the
++//! pages the kernel names are cleared (`crate::watch_reset`). Host
+ //! copies of the same memory can overlap (nested buffers, textures in
+ //! buffers), so what one asks is kept here for the others: a journal of
+ //! each page's last write, numbered by the asking.
+@@ -369,7 +371,9 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
+ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
+     use windows_sys::Win32::System::Memory::GetWriteWatch;
+-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
++    // 1 today: the answer re-arms the watch across the whole asked range.
++    // `crate::watch_reset` asks without the flag and clears only what is named.
++    let flag = crate::watch_reset::ask_flag();
+     let mut count = (last - first) * PAGE / KERNEL_PAGE;
+     j.found.resize(count.max(j.found.len()), 0);
+     let mut granularity = 0;
+@@ -379,7 +383,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+     let failed = crate::vmcalls::timed(
+         || unsafe {
+             GetWriteWatch(
+-                WRITE_WATCH_FLAG_RESET,
++                flag,
+                 (first * PAGE) as *const _,
+                 (last - first) * PAGE,
+                 j.found.as_mut_ptr().cast(),
+@@ -411,6 +415,12 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+             written.insert(page, now);
+         }
+     }
++    // With the switch on, the pages the kernel named are cleared here: before any
++    // copy of them is taken, so a write after this asking is in that copy or found
++    // by the next one. Pages it did not name stay watched, as they are today.
++    if flag == 0 {
++        crate::watch_reset::reset_found(found, count.min(found.len()), granularity as usize);
++    }
+     true
+ }
+ 
+@@ -434,7 +444,9 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
+ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
+     use windows_sys::Win32::System::Memory::GetWriteWatch;
+-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
++    // 1 today: the answer re-arms the watch across the whole asked range.
++    // `crate::watch_reset` asks without the flag and clears only what is named.
++    let flag = crate::watch_reset::ask_flag();
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     // Fast read-only path: when asked ahead for the submission, parallel
+     // refresh threads share the journal without serializing on a mutex.
+@@ -476,7 +488,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
+     let failed = view || crate::vmcalls::timed(
+         || unsafe {
+             GetWriteWatch(
+-                WRITE_WATCH_FLAG_RESET,
++                flag,
+                 (first * PAGE) as *const _,
+                 (last - first) * PAGE,
+                 j.found.as_mut_ptr().cast(),
+@@ -520,6 +532,12 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
+             written.insert(page, now);
+         }
+     }
++    // As in `ask_kernel`: with the switch on, only the pages the kernel named are
++    // cleared. A failing asking names nothing (its `count` is 0) and guards the
++    // range instead, so nothing is cleared for it.
++    if flag == 0 && !failed {
++        crate::watch_reset::reset_found(found, count.min(found.len()), granularity as usize);
++    }
+     for page in guarded {
+         written.insert(page, now);
+     }
 diff --git a/crates/larp-gpu/src/watch/ahead.rs b/crates/larp-gpu/src/watch/ahead.rs
 new file mode 100644
 index 00000000..14e358a5
@@ -9844,6 +12004,220 @@ index 00000000..14e358a5
 +        a.clear();
 +        assert!(a.is_empty());
 +        assert!(!a.contains(3, 4));
++    }
++}
+diff --git a/crates/larp-gpu/src/watch_reset.rs b/crates/larp-gpu/src/watch_reset.rs
+new file mode 100644
+index 00000000..8b40a6bd
+--- /dev/null
++++ b/crates/larp-gpu/src/watch_reset.rs
+@@ -0,0 +1,208 @@
++//! Asking the kernel's write watch without clearing it (`LARP_WATCH_NO_RESET`).
++//!
++//! `GetWriteWatch` with `WRITE_WATCH_FLAG_RESET` answers which pages of a range
++//! were written and re-arms the watch across the whole range it was asked about:
++//! the kernel changes the protection of every page in it, whether or not anything
++//! was written there. `crate::watch` asks over wide runs — one asking ahead covers
++//! the ranges of a whole submission's refreshes — so a reset costs protection
++//! changes for thousands of pages that say nothing, and under Wine every call of
++//! those takes the process's lock over its memory map (`crate::vmcalls`).
++//!
++//! With the switch on the asking is made with flag `0`: the kernel answers and
++//! leaves its dirty bits alone. Only the pages it named are cleared afterwards,
++//! with `ResetWriteWatch`, in contiguous runs of its granularity. A page the kernel
++//! named is cleared before anything copies it, so a later write of it is either
++//! already in that copy or found by the next asking. Pages the kernel does not
++//! name stay watched, exactly as they are today. Nothing is cleared on a failing
++//! asking: the guard path takes those pages instead (`crate::watch::writes`).
++//!
++//! Unset (or `0`) keeps today's asking, which resets the whole range itself.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++/// Counted here rather than in `crate::vmcalls`: these are calls of our own making
++/// beside an asking, not the asking itself.
++static ASKS: AtomicU64 = AtomicU64::new(0);
++static PAGES: AtomicU64 = AtomicU64::new(0);
++static RUNS: AtomicU64 = AtomicU64::new(0);
++static FAILED: AtomicU64 = AtomicU64::new(0);
++/// A clearing the kernel refused is said once: it means those pages stay dirty,
++/// which costs copies rather than correctness.
++static SAID: AtomicBool = AtomicBool::new(false);
++
++/// The kernel's page, the least unit it reports; the run's addresses are rounded onto it.
++const MIN_GRANULARITY: usize = 4096;
++
++/// How many askings pass before the switch says what it cleared, so a run can tell
++/// the clearing from the asking it spared.
++const EVERY: u64 = 512;
++
++/// Whether the value turns the switch on. Trimmed first: a value set from a `.cmd`
++/// file keeps its spaces, and it must still turn the asking over.
++fn parse(raw: Option<&str>) -> bool {
++    raw.map(str::trim).is_some_and(|v| {
++        v.eq_ignore_ascii_case("1")
++            || v.eq_ignore_ascii_case("on")
++            || v.eq_ignore_ascii_case("true")
++            || v.eq_ignore_ascii_case("yes")
++    })
++}
++
++/// `LARP_WATCH_NO_RESET`, read once. Off unless named as on.
++fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = parse(std::env::var("LARP_WATCH_NO_RESET").ok().as_deref());
++        if on {
++            tracing::info!(
++                "watch: LARP_WATCH_NO_RESET=1, the kernel's dirty bits are cleared only where it found writes"
++            );
++        }
++        on
++    })
++}
++
++/// The flag to pass to `GetWriteWatch`: `WRITE_WATCH_FLAG_RESET` (1) today, `0`
++/// with the switch on.
++pub(crate) fn ask_flag() -> u32 {
++    u32::from(!on())
++}
++
++/// The address runs to clear, as `(start, bytes)`.
++///
++/// The kernel answers its addresses in ascending order; they are ordered and
++/// de-duplicated here anyway, so no run is made from an out-of-order answer. Each
++/// run lies on the kernel's granularity: its start is rounded down and its end up.
++/// Pages between two named addresses are cleared with them — a page the kernel
++/// never reports is not dirty, so clearing it costs nothing and keeps the call's
++/// range aligned, which `ResetWriteWatch` requires.
++///
++/// Pure: unit-tested without Windows or title memory.
++pub(crate) fn runs(found: &[usize], granularity: usize) -> Vec<(usize, usize)> {
++    let gran = granularity.max(MIN_GRANULARITY);
++    let mut addresses: Vec<usize> = found.to_vec();
++    addresses.sort_unstable();
++    addresses.dedup();
++    let mut out: Vec<(usize, usize)> = Vec::new();
++    for at in addresses {
++        let start = at / gran * gran;
++        let end = start + gran;
++        match out.last_mut() {
++            // Contiguous on the granularity: joined into the run before it.
++            Some(run) if run.0 + run.1 == start => run.1 = end - run.0,
++            _ => out.push((start, end - start)),
++        }
++    }
++    out
++}
++
++/// Clears the kernel's dirty bits for the pages it named. `found` is the whole
++/// answer buffer, `count` how many entries of it the kernel filled, `granularity`
++/// the unit it reported.
++pub(crate) fn reset_found(found: &[usize], count: usize, granularity: usize) {
++    let gran = granularity.max(MIN_GRANULARITY);
++    let clear = runs(&found[..count], gran);
++    ASKS.fetch_add(1, Ordering::Relaxed);
++    let mut pages = 0u64;
++    for (start, bytes) in &clear {
++        // SAFETY: an address the kernel named as written, inside a reservation it
++        // watches, with a size of whole pages of its granularity.
++        let ok = unsafe {
++            windows_sys::Win32::System::Memory::ResetWriteWatch(
++                *start as *const std::ffi::c_void,
++                *bytes,
++            )
++        } == 0;
++        if ok {
++            pages += (bytes / gran) as u64;
++        } else {
++            FAILED.fetch_add(1, Ordering::Relaxed);
++            if !SAID.swap(true, Ordering::Relaxed) {
++                tracing::warn!(
++                    start = format!("{start:#x}"),
++                    bytes,
++                    "write watch: ResetWriteWatch refused (said once); those pages stay dirty and are copied again"
++                );
++            }
++        }
++    }
++    RUNS.fetch_add(clear.len() as u64, Ordering::Relaxed);
++    PAGES.fetch_add(pages, Ordering::Relaxed);
++    let asks = ASKS.load(Ordering::Relaxed);
++    if asks.is_multiple_of(EVERY) {
++        tracing::info!(
++            asks,
++            pages = PAGES.load(Ordering::Relaxed),
++            runs = RUNS.load(Ordering::Relaxed),
++            failed = FAILED.load(Ordering::Relaxed),
++            "write watch: asked without resetting, cleared only what the kernel found"
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{parse, runs};
++    const GRAN: usize = 4096;
++
++    #[test]
++    fn only_an_explicit_value_turns_it_on() {
++        for v in ["1", "on", "ON", "true", "yes", " 1 ", "1\t"] {
++            assert!(parse(Some(v)), "{v:?} should turn the asking over");
++        }
++        for v in ["", "0", "off", "OFF", "maybe", "2"] {
++            assert!(
++                !parse(Some(v)),
++                "{v:?} should leave today's asking in place"
++            );
++        }
++        assert!(!parse(None));
++    }
++
++    #[test]
++    fn contiguous_pages_clear_as_one_run() {
++        // The kernel answers whole pages of its own granularity, 4 KiB apart.
++        let found = [0x10_0000, 0x10_1000, 0x10_2000, 0x40_0000];
++        assert_eq!(
++            runs(&found, GRAN),
++            vec![(0x10_0000, 3 * GRAN), (0x40_0000, GRAN)]
++        );
++    }
++
++    #[test]
++    fn pages_64_kib_apart_are_not_one_run() {
++        // `watch`'s own unit is 64 KiB; the kernel's answer is 4 KiB. Pages with a
++        // gap of un-named pages between them stay separate runs.
++        let found = [0x10_0000, 0x11_0000];
++        assert_eq!(
++            runs(&found, GRAN),
++            vec![(0x10_0000, GRAN), (0x11_0000, GRAN)]
++        );
++    }
++
++    #[test]
++    fn an_out_of_order_or_repeated_answer_makes_whole_runs() {
++        let found = [0x40_0000, 0x20_1000, 0x20_0000, 0x20_1000];
++        assert_eq!(
++            runs(&found, GRAN),
++            vec![(0x20_0000, 2 * GRAN), (0x40_0000, GRAN)]
++        );
++    }
++
++    #[test]
++    fn nothing_named_clears_nothing() {
++        assert!(runs(&[], GRAN).is_empty());
++    }
++
++    #[test]
++    fn a_partial_answer_clears_only_the_pages_the_kernel_filled() {
++        // The buffer is room for the whole asking; only the first `count` entries are answers.
++        let found = [0x10_0000, 0x10_1000, 0, 0];
++        assert_eq!(runs(&found[..2], GRAN), vec![(0x10_0000, 2 * GRAN)]);
++    }
++
++    #[test]
++    fn a_granularity_below_a_page_clears_whole_pages() {
++        assert_eq!(runs(&[0x10_0000], 0), vec![(0x10_0000, 4096)]);
 +    }
 +}
 diff --git a/crates/larp-hle/src/host.rs b/crates/larp-hle/src/host.rs
@@ -12677,10 +15051,14 @@ index 6b2045cd..1b92744c 100644
          return "  TLS write watch: not installed".into();
      };
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
-index 33057d05..2cff4a2b 100644
+index 33057d05..05a6e41d 100644
 --- a/docs/environment-variables.md
 +++ b/docs/environment-variables.md
-@@ -107,7 +107,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+@@ -104,10 +104,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+ | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `120`) is the longest wait for the blob writer before exiting; the run leaves as soon as every blob is written. |
+ | `LARP_WORKER_STACK_MB` | `0`, `<1..1024>` | `64` under Wine, Rust default elsewhere | Stack size of the pipeline worker threads. Under Wine, vkd3d-proton's DXIL to SPIR-V translation can recurse past the 2 MiB default. Reserved, not committed. `0` = Rust default (2 MiB). |
+ | `LARP_GUARD_HOT` | `<ms>`, `0` | `20` under Wine, `0` elsewhere | A guarded memory block the title writes again within this time of its guarding stays unguarded that long and is re-copied at each refresh instead. Fewer write faults and protection changes, which are far more costly under Wine. `0` = off. |
++| `LARP_WATCH_NO_RESET` | `0`, `1`, `on`, `true`, `yes` | `0` (off) | Ask the kernel's write watch **without** the reset flag: the answer names the pages the title wrote, and the kernel leaves its dirty bits alone. Only the pages the answer names are cleared afterwards, with `ResetWriteWatch` in contiguous runs. Today's asking resets the whole range it was asked about, which re-arms the watch over every page of it — under Wine one protection change and one take of the process's memory-map lock per page, for pages that say nothing. A submission's one asking ahead (`watch::ask_once`) spans thousands of pages, so the reset is the cost of the asking, not the answer. Cleared pages stay correct: they are cleared before any copy of them, so a later write is in that copy or found by the next asking; pages the kernel does not name stay watched. Every 512 askings one `write watch:` log line reports askings, pages cleared, runs and refusals. Added 2026-12: unit-tested only, not yet measured in play. |
  | `LARP_WINE_NO_SPARSE` | `0`, `1` | `1` under Wine, `0` elsewhere | No reserved (tiled) buffers: ray tracing structure memory, the positions pool and streamed geometry buffers are made whole. Works around an NVIDIA driver GPU VA mapping failure under Proton + vkd3d-proton (`intermapRegisterDmaMapping: Failed to insert new mapping node`) that took the whole PC down. `0` = keep reserved buffers. |
  | `LARP_PIPELINE_CACHE_DIR` | `<folder>` | unset (`pipelines\` under `LARP_CACHE_DIR`) | Folder for the compiled pipeline cache only (`blobs-windows-v1-*`, `created-pipelines.bin`, `created-shaders.bin`, `quad-pipelines.txt`), e.g. on another drive; everything else stays under `LARP_CACHE_DIR`. Created if missing. Also `pipeline_cache_dir = <folder>` in `data\<title id>\settings.ini`; the variable wins over the file. A folder that cannot be created (or is inside the larp source tree) is reported with one warning and the default is used. Moving the folder does not move existing files: copy them, or the pipelines are compiled again. |
  | `LARP_PIPELINE_BLOBS` | `0`, `1` | `1` | `0` keeps no compiled pipelines on disk (`pipelines\blobs-*`) and loads none from there: every pipeline is compiled anew each run, while the lists of earlier runs' pipelines are kept. A workaround for corruption from cached blobs under Wine with Mesa RADV (#732). |
@@ -12691,7 +15069,7 @@ index 33057d05..2cff4a2b 100644
  | `LARP_KEEP_DRAWN_PIPELINES` | `0`, `off`, `false`, `no` to disable | `1` (on) | Keeps only the graphics pipelines that actual draws asked for in earlier runs (`drawn-pipelines.txt`) resident in RAM at startup to eliminate first-use hitches without requiring 64 GB RAM. Automatically pauses retention if Windows commit headroom falls below 4 GiB, and is disabled during `LARP_PRELOAD=1` runs. |
  | `LARP_KEEP_GRAPHICS_PIPELINES` | `0`, `1` | `0` (off) | Keeps warmed graphics pipelines in system RAM to reduce first-use hitches. Enable only with **64 GB or more of installed system RAM** and sufficient Windows commit headroom. The page file and memory committed by other processes affect that headroom. The log reports current commit and the limit at startup, warns below 64 GiB of startup headroom, and checks every 30 seconds for headroom below 8 GiB during play. Set `keep_graphics_pipelines = on` under `[layer]` in `data\<title id>\settings.ini` for a persistent setting. The environment variable takes precedence when set. Restart to apply. |
  | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
-@@ -131,6 +134,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+@@ -131,6 +135,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
  | `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
  | `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
  | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |

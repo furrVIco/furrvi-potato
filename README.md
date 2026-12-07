@@ -21,7 +21,15 @@ larp's newer main, plus open upstream PRs that cut GPU and CPU work a frame or s
 
 No game files are included: larp runs your own copy of the game.
 
-## What's in v1.1.1
+## What's in v1.1.2
+
+v1.1.1 plus five more open upstream PRs for the CPU cost of each frame (not yet reviewed upstream: a test build):
+#1755 (descriptor staging ranges checked without a lock), #1762 (resource lookups without a lock), #1765 (object
+bookkeeping without a lock on the common paths), #1766 (stall counters padded apart) and #1752 (the write watch asked
+without a reset, opt-in: `LARP_WATCH_NO_RESET=1`). The shader translator, replacement shaders and pipeline
+descriptions are unchanged, so updating keeps the shader and pipeline caches.
+
+## What was in v1.1.1
 
 v1.1.0 plus:
 
